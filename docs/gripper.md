@@ -38,6 +38,12 @@ In this frame +Z points out of the jaws and the jaws open along Y.
 
 ## Calibration
 
+The jaws travel about 3950 counts (347°) from closed to fully open, close to one full servo turn.
+The whole travel must sit inside 0…4095 without crossing the encoder wrap. On the reference
+follower the closed stop reads about 4020 and the open stop about 70, with `closed_position: 4000` and
+`open_position: 105`. `cmd/findstop` finds both stops at reduced torque (`-id 6 -dir 1` closes)
+and shifts the reading with `-shift`.
+
 1. `{"command": "torque", "enabled": false}`
 2. Close the jaws by hand, then `{"command": "calibrate_closed"}`.
 3. Open them fully, then `{"command": "calibrate_open"}`.

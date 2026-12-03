@@ -19,7 +19,7 @@ default, set up the same way as for the [LeRobot plugin](https://github.com/robo
 | `port` | string | yes | Serial device of the servo bus. |
 | `baud_rate` | int | no | Default `1000000`. |
 | `servo_ids` | int[5] | no | Servo IDs of joints 1-5. Default `[1, 2, 3, 4, 5]`. |
-| `joint_directions` | int[5] | no | `1` or `-1` per joint: the sign between servo counts and the kinematic angle. Default all `1`. |
+| `joint_directions` | int[5] | no | `1` or `-1` per joint: the sign between servo counts and the kinematic angle. Default `[1, -1, -1, 1, 1]`, as measured on the SO-ARM 102 follower. |
 | `zero_positions` | int[5] | no | Raw servo count per joint at the kinematic zero pose. Default `2048`, which `set_zero` calibrates to. |
 | `speed_degs_per_sec` | float | no | Speed of the fastest joint in a move. Default `60`, maximum `400`. |
 
@@ -43,12 +43,45 @@ horizontal pointing forward, and the gripper points forward along +X.
 
 ## Calibration
 
+The zero pose is **not** the folded rest pose. Resting folded, the upper arm lies back on its stop
+(shoulder_lift ≈ +91°) and the forearm lies forward on top of it (elbow_flex ≈ −85°).
+
+The default `joint_directions` are `[1, -1, -1, 1, 1]`, measured on the follower: the shoulder
+lift and elbow servos count against the kinematic angle.
+
+### From the mechanical stops (recommended)
+
+The shoulder back stop is the URDF's +91° limit and the elbow fold stop its −90° limit, so the two
+joints that carry the arm calibrate without holding anything by hand. Stop viam-server first:
+the tool needs the servo bus to itself.
+
+```sh
+go build -o findstop ./cmd/findstop
+# Elbow: fold it onto its stop at 25 % torque, with the shoulder tilted forward of its stop.
+./findstop -id 3 -dir 1 -torque 250
+# Shoulder: lay it back onto its stop with the elbow folded. Nothing then swings behind the arm.
+./findstop -id 2 -dir -1 -torque 350
+```
+
+Each run prints the raw count at the stop. Shift each servo's reading so the zero pose reads 2048:
+for the shoulder, stop + 1035 must become 2048; for the elbow, stop − 1024 must:
+
+```sh
+./findstop -id 2 -shift <2048 - (shoulder stop + 1035)>
+./findstop -id 3 -shift <2048 - (elbow stop - 1024)>
+```
+
+The pan, wrist flex and wrist roll joints have no stop near zero. Pose them by hand (pan straight
+ahead, wrist straight, jaws opening sideways) and run `set_zero`, then redo the two stops above.
+
+### By hand
+
 1. Turn torque off: `{"command": "torque", "enabled": false}`.
-2. Move the arm by hand to the zero pose above and hold it there.
+2. Hold the arm in the zero pose above.
 3. Run `{"command": "set_zero"}`. This writes each servo's position offset (EEPROM) so the
    pose reads 2048. It replaces a LeRobot calibration on the same servos.
-4. Move one joint at a time with small joint moves, and flip its entry in `joint_directions` if
-   it turns the wrong way.
+
+Either way, finish by moving one joint at a time with small moves to check its direction.
 
 ## DoCommand
 

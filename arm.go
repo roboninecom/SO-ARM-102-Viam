@@ -33,6 +33,10 @@ const (
 )
 
 // JointNames are the arm joints in kinematic order, named as in the LeRobot SO-ARM 102 plugin.
+// defaultDirections are the SO-ARM 102 follower's servo directions: the shoulder lift and elbow
+// servos count against the kinematic angle.
+var defaultDirections = [numJoints]int{1, -1, -1, 1, 1}
+
 var JointNames = []string{"shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"}
 
 func init() {
@@ -52,6 +56,7 @@ type Config struct {
 	// ServoIDs of joints 1-5. Default [1, 2, 3, 4, 5].
 	ServoIDs []int `json:"servo_ids,omitempty"`
 	// JointDirections is +1 or -1 per joint, the sign between raw counts and the kinematic angle.
+	// Default defaultDirections, measured on the SO-ARM 102 follower.
 	JointDirections []int `json:"joint_directions,omitempty"`
 	// ZeroPositions is the raw count per joint at 0 rad in the kinematics. Default 2048,
 	// which is what DoCommand set_zero calibrates the servos to.
@@ -117,7 +122,7 @@ func NewArm(ctx context.Context, _ resource.Dependencies, name resource.Name, co
 	if len(ids) == 0 {
 		ids = []int{1, 2, 3, 4, 5}
 	}
-	chain, err := newFeetechChain(ctx, conf.Port, baud, ids)
+	chain, err := newFeetechChain(ctx, conf.Port, baud, ids, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +144,7 @@ func newArmWithChain(name resource.Name, conf Config, chain servoChain, logger l
 	}
 	joints := make([]calib.Joint, numJoints)
 	for i := range joints {
-		j := calib.Joint{Name: JointNames[i], Zero: calib.Center, Direction: 1, Lower: limits[i].Min, Upper: limits[i].Max}
+		j := calib.Joint{Name: JointNames[i], Zero: calib.Center, Direction: defaultDirections[i], Lower: limits[i].Min, Upper: limits[i].Max}
 		if len(conf.ZeroPositions) == numJoints {
 			j.Zero = conf.ZeroPositions[i]
 		}

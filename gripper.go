@@ -119,7 +119,7 @@ func NewGripper(
 	if id == 0 {
 		id = defaultGripperID
 	}
-	chain, err := newFeetechChain(ctx, conf.Port, baud, []int{id})
+	chain, err := newFeetechChain(ctx, conf.Port, baud, []int{id}, logger)
 	if err != nil {
 		return nil, err
 	}
