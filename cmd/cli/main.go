@@ -24,7 +24,7 @@ func realMain() error {
 	deps := resource.Dependencies{}
 	// can load these from a remote machine if you need
 
-	cfg := soarm102.Config{}
+	cfg := soarm102.Config{Port: "/dev/ttyACM0"}
 
 	thing, err := soarm102.NewArm(ctx, deps, arm.Named("foo"), cfg, logger)
 	if err != nil {
