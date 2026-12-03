@@ -1,10 +1,10 @@
-# Lints, builds and tests the module on every pull request and push to main.
+# Lints, builds and tests the module on every pull request and push to master.
 # Publishing a release is handled separately by deploy.yml.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
 
 permissions:
