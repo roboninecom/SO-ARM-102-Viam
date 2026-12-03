@@ -1,0 +1,13 @@
+{
+  "module_name": "so-arm102",
+  "visibility": "public",
+  "namespace": "robonine",
+  "language": "go",
+  "resource_type": "component",
+  "resource_subtype": "arm",
+  "model_name": "arm",
+  "initialize_git": false,
+  "generator_version": "0.1.0",
+  "generated_on": "2026-12-03T08:31:38.903529138Z",
+  "module_readme_link": "README.md"
+}
