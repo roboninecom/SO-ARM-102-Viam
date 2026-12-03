@@ -127,12 +127,6 @@ func (d *driver) setTorque(ctx context.Context, on bool) error {
 	return nil
 }
 
-func (d *driver) isTorqueOn() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.torqueOn
-}
-
 // waitArrived blocks until every servo is within tolerance of goal, or the servos have stopped
 // after the expected travel time, and returns the final positions. A cancelled context stops
 // the servos where they are.
