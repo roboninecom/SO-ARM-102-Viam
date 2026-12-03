@@ -3,14 +3,14 @@
 Viam module for the [Robonine SO-ARM 102](https://github.com/roboninecom/SO-ARM102) robot arm,
 built on Feetech STS servos.
 
-Module ID: `robonine:so-arm102` in the [Viam registry](https://app.viam.com/registry).
+Module ID: `robonine:so-arm102` in the [Viam registry](https://app.viam.com/module/robonine/so-arm102).
 
 ## Models
 
 | Model | API | Status |
 |---|---|---|
-| [`robonine:so-arm102:arm`](docs/arm.md) | `rdk:component:arm` | untested on hardware |
-| [`robonine:so-arm102:gripper`](docs/gripper.md) | `rdk:component:gripper` | untested on hardware |
+| [`robonine:so-arm102:arm`](docs/arm.md) | `rdk:component:arm` | tested on the SO-ARM 102 follower |
+| [`robonine:so-arm102:gripper`](docs/gripper.md) | `rdk:component:gripper` | tested on the SO-ARM 102 follower |
 
 ## Machine configuration
 
@@ -29,7 +29,7 @@ Both components share one serial port:
       "name": "gripper",
       "api": "rdk:component:gripper",
       "model": "robonine:so-arm102:gripper",
-      "attributes": { "port": "/dev/ttyACM0", "closed_position": 1980, "open_position": 3050 },
+      "attributes": { "port": "/dev/ttyACM0", "closed_position": 4000, "open_position": 105 },
       "frame": {
         "parent": "arm",
         "translation": { "x": 0, "y": 0, "z": 131.5 },
@@ -41,7 +41,8 @@ Both components share one serial port:
 ```
 
 Calibrate the arm and the gripper first: see [docs/arm.md](docs/arm.md#calibration) and
-[docs/gripper.md](docs/gripper.md#calibration). The gripper positions above are placeholders.
+[docs/gripper.md](docs/gripper.md#calibration). The gripper positions above are
+from the reference follower; each servo's offset differs, so measure your own.
 
 ## Build
 
