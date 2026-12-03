@@ -71,7 +71,11 @@ func newFeetechChain(ctx context.Context, port string, baud int, ids []int, logg
 }
 
 func (c *feetechChain) Positions(ctx context.Context) ([]int, error) {
+	// A sync read now and then misses a byte on a busy bus; one retry clears it.
 	m, err := c.group.Positions(ctx)
+	if err != nil && ctx.Err() == nil {
+		m, err = c.group.Positions(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
