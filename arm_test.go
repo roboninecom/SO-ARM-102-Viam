@@ -24,6 +24,9 @@ type fakeChain struct {
 	torque bool
 	last   time.Time
 	zeroed bool
+	limits []int
+	// stopAt, when set, is a raw position per servo the fake cannot pass, like an object in the jaws.
+	stopAt []int
 }
 
 func newFakeChain(raw ...int) *fakeChain {
@@ -46,10 +49,18 @@ func (c *fakeChain) advance() {
 	for i := range c.pos {
 		step := float64(c.speeds[i]) * dt
 		d := float64(c.goals[i]) - c.pos[i]
+		prev := c.pos[i]
 		if math.Abs(d) <= step {
 			c.pos[i] = float64(c.goals[i])
 		} else {
 			c.pos[i] += math.Copysign(step, d)
+		}
+		// An obstacle at stopAt stops the servo when it would cross it.
+		if c.stopAt != nil {
+			s := float64(c.stopAt[i])
+			if (prev-s)*(c.pos[i]-s) < 0 || (prev == s && c.pos[i] < s) {
+				c.pos[i] = s
+			}
 		}
 	}
 }
@@ -79,6 +90,13 @@ func (c *fakeChain) SetTorque(_ context.Context, on bool) error {
 	defer c.mu.Unlock()
 	c.advance()
 	c.torque = on
+	return nil
+}
+
+func (c *fakeChain) SetTorqueLimit(_ context.Context, permille []int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.limits = append([]int(nil), permille...)
 	return nil
 }
 

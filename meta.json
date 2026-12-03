@@ -28,6 +28,12 @@
       "model": "robonine:so-arm102:arm",
       "short_description": "Joints 1-5 of the SO-ARM 102 follower arm (Feetech STS servos)",
       "markdown_link": "docs/arm.md"
+    },
+    {
+      "api": "rdk:component:gripper",
+      "model": "robonine:so-arm102:gripper",
+      "short_description": "Parallel gripper of the SO-ARM 102 (servo 6), with grip detection",
+      "markdown_link": "docs/gripper.md"
     }
   ]
 }

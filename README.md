@@ -10,7 +10,38 @@ Module ID: `robonine:so-arm102` in the [Viam registry](https://app.viam.com/regi
 | Model | API | Status |
 |---|---|---|
 | [`robonine:so-arm102:arm`](docs/arm.md) | `rdk:component:arm` | untested on hardware |
-| `robonine:so-arm102:gripper` | `rdk:component:gripper` | planned |
+| [`robonine:so-arm102:gripper`](docs/gripper.md) | `rdk:component:gripper` | untested on hardware |
+
+## Machine configuration
+
+Both components share one serial port:
+
+```json
+{
+  "components": [
+    {
+      "name": "arm",
+      "api": "rdk:component:arm",
+      "model": "robonine:so-arm102:arm",
+      "attributes": { "port": "/dev/ttyACM0" }
+    },
+    {
+      "name": "gripper",
+      "api": "rdk:component:gripper",
+      "model": "robonine:so-arm102:gripper",
+      "attributes": { "port": "/dev/ttyACM0", "closed_position": 1980, "open_position": 3050 },
+      "frame": {
+        "parent": "arm",
+        "translation": { "x": 0, "y": 0, "z": 131.5 },
+        "orientation": { "type": "ov_degrees", "value": { "x": 0, "y": 0, "z": 1, "th": 0 } }
+      }
+    }
+  ]
+}
+```
+
+Calibrate the arm and the gripper first: see [docs/arm.md](docs/arm.md#calibration) and
+[docs/gripper.md](docs/gripper.md#calibration). The gripper positions above are placeholders.
 
 ## Build
 

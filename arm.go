@@ -30,12 +30,6 @@ const (
 	defaultBaudRate  = 1_000_000
 	defaultSpeedDegS = 60.0
 	maxSpeedDegS     = 400.0
-	pollInterval     = 20 * time.Millisecond
-	// reachedTolerance is how close, in counts (about 1°), a joint must get to count as arrived.
-	reachedTolerance = 12
-	// settleTime is how long joints must stay still, after the expected travel time, to count as
-	// stopped short of the goal (for example under load).
-	settleTime = 300 * time.Millisecond
 )
 
 // JointNames are the arm joints in kinematic order, named as in the LeRobot SO-ARM 102 plugin.
@@ -95,17 +89,14 @@ type soArm102 struct {
 	name   resource.Name
 	logger logging.Logger
 	model  referenceframe.Model
-	joints []calib.Joint
-	// speed is the default speed of the fastest joint, in counts per second.
-	speed int
+	drv    *driver
+	opMgr  *operation.SingleOperationManager
+	moving atomic.Bool
 
-	opMgr *operation.SingleOperationManager
-	// mu serialises commands to the servos.
+	// mu guards joints (set_zero rewrites them) and manualMode.
 	mu         sync.Mutex
-	chain      servoChain
-	torqueOn   bool
+	joints     []calib.Joint
 	manualMode bool
-	moving     atomic.Bool
 }
 
 func newArm(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (arm.Arm, error) {
@@ -170,9 +161,8 @@ func newArmWithChain(name resource.Name, conf Config, chain servoChain, logger l
 		logger: logger,
 		model:  model,
 		joints: joints,
-		speed:  max(1, calib.RadiansToCounts(speed*math.Pi/180)),
+		drv:    newDriver(chain, numJoints, speed, logger),
 		opMgr:  operation.NewSingleOperationManager(),
-		chain:  chain,
 	}, nil
 }
 
@@ -181,16 +171,12 @@ func (a *soArm102) Name() resource.Name {
 }
 
 func (a *soArm102) JointPositions(ctx context.Context, _ map[string]interface{}) ([]referenceframe.Input, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.readInputsLocked(ctx)
-}
-
-func (a *soArm102) readInputsLocked(ctx context.Context) ([]referenceframe.Input, error) {
-	raw, err := a.chain.Positions(ctx)
+	raw, err := a.drv.positions(ctx)
 	if err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	out := make([]referenceframe.Input, numJoints)
 	for i, j := range a.joints {
 		out[i] = j.ToRadians(raw[i])
@@ -240,7 +226,7 @@ func (a *soArm102) MoveThroughJointPositions(
 		}
 		goals[i] = g
 	}
-	speed := a.speed
+	speed := a.drv.speed
 	if options != nil && options.MaxVelRads > 0 {
 		speed = max(1, min(speed, calib.RadiansToCounts(options.MaxVelRads)))
 	}
@@ -250,7 +236,7 @@ func (a *soArm102) MoveThroughJointPositions(
 	a.moving.Store(true)
 	defer a.moving.Store(false)
 	for _, g := range goals {
-		if err := a.moveTo(ctx, g, speed); err != nil {
+		if _, err := a.drv.moveTo(ctx, g, speed); err != nil {
 			return err
 		}
 	}
@@ -278,11 +264,11 @@ func (a *soArm102) MoveThroughJointPositionsStreamed(
 		for _, p := range batch {
 			goal, err := a.toCounts(p.Positions)
 			if err != nil {
-				return a.stopWith(err)
+				return a.drv.stopWith(err)
 			}
 			if !started {
 				// Move to the first point at the default speed, then start the clock.
-				if err := a.moveTo(ctx, goal, a.speed); err != nil {
+				if _, err := a.drv.moveTo(ctx, goal, a.drv.speed); err != nil {
 					return err
 				}
 				start, prev, prevT, started = time.Now(), goal, p.Time, true
@@ -290,7 +276,7 @@ func (a *soArm102) MoveThroughJointPositionsStreamed(
 			}
 			dt := (p.Time - prevT).Seconds()
 			if dt <= 0 {
-				return a.stopWith(fmt.Errorf("trajectory times must increase, got %v after %v", p.Time, prevT))
+				return a.drv.stopWith(fmt.Errorf("trajectory times must increase, got %v after %v", p.Time, prevT))
 			}
 			speeds := make([]int, numJoints)
 			for i := range goal {
@@ -298,9 +284,9 @@ func (a *soArm102) MoveThroughJointPositionsStreamed(
 			}
 			// Send each goal when the previous waypoint is due, with speeds that arrive on time.
 			if err := sleepUntil(ctx, start.Add(prevT)); err != nil {
-				return a.stopWith(err)
+				return a.drv.stopWith(err)
 			}
-			if err := a.setGoals(ctx, goal, speeds); err != nil {
+			if err := a.drv.setGoals(ctx, goal, speeds); err != nil {
 				return err
 			}
 			prev, prevT = goal, p.Time
@@ -308,22 +294,25 @@ func (a *soArm102) MoveThroughJointPositionsStreamed(
 		select {
 		case responses <- arm.Response{}:
 		case <-ctx.Done():
-			return a.stopWith(ctx.Err())
+			return a.drv.stopWith(ctx.Err())
 		}
 	}
 	if !started {
 		return nil
 	}
 	if err := sleepUntil(ctx, start.Add(prevT)); err != nil {
-		return a.stopWith(err)
+		return a.drv.stopWith(err)
 	}
-	return a.waitArrived(ctx, prev, 0)
+	_, err := a.drv.waitArrived(ctx, prev, 0)
+	return err
 }
 
 func (a *soArm102) toCounts(positions []referenceframe.Input) ([]int, error) {
 	if len(positions) != numJoints {
 		return nil, fmt.Errorf("expected %d joint positions, got %d", numJoints, len(positions))
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	goals := make([]int, numJoints)
 	for i, j := range a.joints {
 		c, err := j.ToCounts(positions[i])
@@ -335,126 +324,9 @@ func (a *soArm102) toCounts(positions []referenceframe.Input) ([]int, error) {
 	return goals, nil
 }
 
-// moveTo drives all joints to goal so they arrive together, the fastest at speed counts/s.
-func (a *soArm102) moveTo(ctx context.Context, goal []int, speed int) error {
-	a.mu.Lock()
-	cur, err := a.chain.Positions(ctx)
-	a.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	maxDelta := 0
-	for i := range goal {
-		maxDelta = max(maxDelta, absInt(goal[i]-cur[i]))
-	}
-	if maxDelta <= reachedTolerance {
-		return nil
-	}
-	travel := float64(maxDelta) / float64(speed)
-	speeds := make([]int, numJoints)
-	for i := range goal {
-		speeds[i] = max(1, int(math.Ceil(float64(absInt(goal[i]-cur[i]))/travel)))
-	}
-	if err := a.setGoals(ctx, goal, speeds); err != nil {
-		return err
-	}
-	return a.waitArrived(ctx, goal, time.Duration(travel*float64(time.Second)))
-}
-
-func (a *soArm102) setGoals(ctx context.Context, goal, speeds []int) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.torqueOn {
-		// Hold the current pose first, so enabling torque does not jump to a stale goal.
-		cur, err := a.chain.Positions(ctx)
-		if err != nil {
-			return err
-		}
-		if err := a.chain.SetGoals(ctx, cur, speeds); err != nil {
-			return err
-		}
-		if err := a.chain.SetTorque(ctx, true); err != nil {
-			return err
-		}
-		a.torqueOn = true
-	}
-	return a.chain.SetGoals(ctx, goal, speeds)
-}
-
-// waitArrived blocks until every joint is within tolerance of goal, or the joints have stopped
-// after the expected travel time. A cancelled context stops the arm where it is.
-func (a *soArm102) waitArrived(ctx context.Context, goal []int, travel time.Duration) error {
-	start := time.Now()
-	deadline := start.Add(3*travel + 5*time.Second)
-	var last []int
-	stillSince := time.Time{}
-	for {
-		select {
-		case <-ctx.Done():
-			return a.stopWith(ctx.Err())
-		case <-time.After(pollInterval):
-		}
-		a.mu.Lock()
-		cur, err := a.chain.Positions(ctx)
-		a.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		worst := 0
-		for i := range goal {
-			worst = max(worst, absInt(goal[i]-cur[i]))
-		}
-		if worst <= reachedTolerance {
-			return nil
-		}
-		now := time.Now()
-		if last != nil && equalWithin(cur, last, 1) {
-			if stillSince.IsZero() {
-				stillSince = now
-			}
-			if now.Sub(start) > travel && now.Sub(stillSince) >= settleTime {
-				a.logger.Debugf("arm stopped %.1f° from its goal", calib.CountsToRadians(worst)*180/math.Pi)
-				return nil
-			}
-		} else {
-			stillSince = time.Time{}
-		}
-		last = cur
-		if now.After(deadline) {
-			return a.stopWith(fmt.Errorf("arm did not reach its goal within %v, %.1f° off",
-				now.Sub(start).Round(time.Millisecond), calib.CountsToRadians(worst)*180/math.Pi))
-		}
-	}
-}
-
-// stopWith holds the arm where it is and returns err.
-func (a *soArm102) stopWith(err error) error {
-	// The caller's context may be cancelled already; stopping must still go out.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	return errors.Join(err, a.holdHere(ctx))
-}
-
-func (a *soArm102) holdHere(ctx context.Context) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.torqueOn {
-		return nil
-	}
-	cur, err := a.chain.Positions(ctx)
-	if err != nil {
-		return err
-	}
-	speeds := make([]int, numJoints)
-	for i := range speeds {
-		speeds[i] = a.speed
-	}
-	return a.chain.SetGoals(ctx, cur, speeds)
-}
-
 func (a *soArm102) Stop(ctx context.Context, _ map[string]interface{}) error {
 	a.opMgr.CancelRunning(ctx)
-	return a.holdHere(ctx)
+	return a.drv.holdHere(ctx)
 }
 
 func (a *soArm102) IsMoving(context.Context) (bool, error) {
@@ -488,48 +360,34 @@ func (a *soArm102) Properties(context.Context, map[string]interface{}) (arm.Prop
 
 // SetManualMode turns torque off so the arm can be moved by hand, or back on holding the current pose.
 func (a *soArm102) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, _ map[string]interface{}) error {
-	if manualMode {
-		a.opMgr.CancelRunning(ctx)
+	if !manualMode {
+		a.mu.Lock()
+		wasManual := a.manualMode
+		a.manualMode = false
+		a.mu.Unlock()
+		if !wasManual {
+			return nil
+		}
+		// Re-enable torque holding wherever the arm was left.
+		return a.drv.setTorque(ctx, true)
+	}
+	a.opMgr.CancelRunning(ctx)
+	if err := a.drv.setTorque(ctx, false); err != nil {
+		return err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if manualMode {
-		if err := a.chain.SetTorque(ctx, false); err != nil {
-			return err
-		}
-		a.torqueOn, a.manualMode = false, true
-		if enabledFor > 0 {
-			a.logger.Infof("manual mode for %v", enabledFor)
-			time.AfterFunc(enabledFor, func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				if err := a.SetManualMode(ctx, false, 0, nil); err != nil {
-					a.logger.Warnf("leave manual mode: %v", err)
-				}
-			})
-		}
-		return nil
+	a.manualMode = true
+	a.mu.Unlock()
+	if enabledFor > 0 {
+		a.logger.Infof("manual mode for %v", enabledFor)
+		time.AfterFunc(enabledFor, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := a.SetManualMode(ctx, false, 0, nil); err != nil {
+				a.logger.Warnf("leave manual mode: %v", err)
+			}
+		})
 	}
-	if !a.manualMode {
-		return nil
-	}
-	a.manualMode = false
-	// Re-enable torque holding wherever the arm was left.
-	cur, err := a.chain.Positions(ctx)
-	if err != nil {
-		return err
-	}
-	speeds := make([]int, numJoints)
-	for i := range speeds {
-		speeds[i] = a.speed
-	}
-	if err := a.chain.SetGoals(ctx, cur, speeds); err != nil {
-		return err
-	}
-	if err := a.chain.SetTorque(ctx, true); err != nil {
-		return err
-	}
-	a.torqueOn = true
 	return nil
 }
 
@@ -549,12 +407,15 @@ func (a *soArm102) checkNotManual() error {
 }
 
 func (a *soArm102) Status(ctx context.Context) (map[string]interface{}, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	tel, err := a.chain.Telemetry(ctx)
+	a.drv.mu.Lock()
+	tel, err := a.drv.chain.Telemetry(ctx)
+	torqueOn := a.drv.torqueOn
+	a.drv.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	joints := make([]interface{}, len(tel))
 	for i, t := range tel {
 		joints[i] = map[string]interface{}{
@@ -570,7 +431,7 @@ func (a *soArm102) Status(ctx context.Context) (map[string]interface{}, error) {
 	}
 	return map[string]interface{}{
 		"joints":      joints,
-		"torque_on":   a.torqueOn,
+		"torque_on":   torqueOn,
 		"manual_mode": a.manualMode,
 		"is_moving":   a.moving.Load(),
 	}, nil
@@ -589,15 +450,18 @@ func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 		return a.Status(ctx)
 	case "set_zero":
 		a.opMgr.CancelRunning(ctx)
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if err := a.chain.SetZeroHere(ctx); err != nil {
+		a.drv.mu.Lock()
+		err := a.drv.chain.SetZeroHere(ctx)
+		a.drv.torqueOn = false
+		a.drv.mu.Unlock()
+		if err != nil {
 			return nil, err
 		}
-		a.torqueOn = false
+		a.mu.Lock()
 		for i := range a.joints {
 			a.joints[i].Zero = calib.Center
 		}
+		a.mu.Unlock()
 		return map[string]interface{}{
 			"result": "position offsets written; remove zero_positions from the config if set",
 		}, nil
@@ -609,25 +473,9 @@ func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 		if !enabled {
 			a.opMgr.CancelRunning(ctx)
 		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if enabled {
-			cur, err := a.chain.Positions(ctx)
-			if err != nil {
-				return nil, err
-			}
-			speeds := make([]int, numJoints)
-			for i := range speeds {
-				speeds[i] = a.speed
-			}
-			if err := a.chain.SetGoals(ctx, cur, speeds); err != nil {
-				return nil, err
-			}
-		}
-		if err := a.chain.SetTorque(ctx, enabled); err != nil {
+		if err := a.drv.setTorque(ctx, enabled); err != nil {
 			return nil, err
 		}
-		a.torqueOn = enabled
 		return map[string]interface{}{"torque_on": enabled}, nil
 	default:
 		return nil, fmt.Errorf("unknown command %q; supported: status, set_zero, torque", name)
@@ -636,34 +484,5 @@ func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 
 func (a *soArm102) Close(ctx context.Context) error {
 	a.opMgr.CancelRunning(ctx)
-	return a.chain.Close()
-}
-
-func sleepUntil(ctx context.Context, t time.Time) error {
-	d := time.Until(t)
-	if d <= 0 {
-		return ctx.Err()
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
-}
-
-func absInt(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
-}
-
-func equalWithin(a, b []int, tol int) bool {
-	for i := range a {
-		if absInt(a[i]-b[i]) > tol {
-			return false
-		}
-	}
-	return true
+	return a.drv.chain.Close()
 }

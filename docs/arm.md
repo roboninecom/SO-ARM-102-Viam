@@ -28,7 +28,7 @@ default, set up the same way as for the [LeRobot plugin](https://github.com/robo
 [`kinematics/so_arm102.urdf`](../kinematics/so_arm102.urdf) is generated from the hardware
 repository's URDF by [`tools/gen_viam_urdf.py`](../tools/gen_viam_urdf.py), with one bounding box per
 link for collision checking. The arm's frame ends at the wrist roll axis, with +Z pointing out
-of the wrist. Attach the gripper with its `frame` parent set to the arm.
+of the wrist. Attach the gripper with its `frame` parent set to the arm, see [gripper.md](gripper.md).
 
 At the **zero pose** (all joints 0) the upper arm is vertical, the forearm and wrist are
 horizontal pointing forward, and the gripper points forward along +X.
