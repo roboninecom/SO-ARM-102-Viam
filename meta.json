@@ -1,0 +1,21 @@
+{
+  "$schema": "https://dl.viam.dev/module.schema.json",
+  "module_id": "robonine:so-arm102",
+  "visibility": "public",
+  "url": "https://github.com/roboninecom/SO-ARM-102-Viam",
+  "description": "Control the Robonine SO-ARM 102 robot arm (Feetech STS servos) and its parallel gripper.",
+  "markdown_link": "README.md",
+  "entrypoint": "bin/so-arm102",
+  "first_run": "",
+  "build": {
+    "build": "make module.tar.gz",
+    "setup": "make setup",
+    "path": "module.tar.gz",
+    "arch": [
+      "linux/amd64",
+      "linux/arm64",
+      "darwin/arm64"
+    ]
+  },
+  "license": "Apache-2.0"
+}
