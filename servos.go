@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/hipsterbrown/feetech-servo/feetech"
+	"go.viam.com/rdk/logging"
 
 	"soarm102/internal/busmgr"
 	"soarm102/internal/calib"
@@ -45,7 +46,7 @@ type feetechChain struct {
 	ids     []int
 }
 
-func newFeetechChain(ctx context.Context, port string, baud int, ids []int) (*feetechChain, error) {
+func newFeetechChain(ctx context.Context, port string, baud int, ids []int, logger logging.Logger) (*feetechChain, error) {
 	bus, release, err := busmgr.Acquire(port, baud)
 	if err != nil {
 		return nil, err
@@ -53,10 +54,15 @@ func newFeetechChain(ctx context.Context, port string, baud int, ids []int) (*fe
 	c := &feetechChain{bus: bus, release: release, ids: ids}
 	for _, id := range ids {
 		s := feetech.NewServo(bus, id, nil)
-		if err := s.DetectModel(ctx); err != nil {
-			if _, flagged := feetech.ConditionStatus(err); !flagged {
-				return nil, errors.Join(fmt.Errorf("servo %d on %s did not answer: %w", id, port, err), release())
-			}
+		num, err := bus.Ping(ctx, id)
+		if _, flagged := feetech.ConditionStatus(err); err != nil && !flagged {
+			return nil, errors.Join(fmt.Errorf("servo %d on %s did not answer: %w", id, port, err), release())
+		}
+		if m, ok := feetech.GetModelByNumber(num); ok {
+			s.SetModel(m)
+		} else {
+			// Every STS servo shares the register layout the module uses; keep the STS3215 table.
+			logger.Warnf("servo %d reports unknown model number %d; treating it as an STS-series servo", id, num)
 		}
 		c.servos = append(c.servos, s)
 	}
@@ -111,15 +117,15 @@ func (c *feetechChain) Telemetry(ctx context.Context) ([]JointTelemetry, error) 
 	if err != nil {
 		return nil, err
 	}
-	temp, err := c.group.ReadRegister(ctx, "present_temp")
+	temp, err := c.readRegister(ctx, feetech.RegPresentTemp)
 	if err != nil {
 		return nil, err
 	}
-	volt, err := c.group.ReadRegister(ctx, "present_voltage")
+	volt, err := c.readRegister(ctx, feetech.RegPresentVoltage)
 	if err != nil {
 		return nil, err
 	}
-	load, err := c.group.ReadRegister(ctx, "present_load")
+	load, err := c.readRegister(ctx, feetech.RegPresentLoad)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +149,12 @@ func (c *feetechChain) Telemetry(ctx context.Context) ([]JointTelemetry, error) 
 		out[i] = t
 	}
 	return out, nil
+}
+
+// readRegister sync-reads one register from every servo. ServoGroup.ReadRegister only resolves
+// registers for models with their own register table, which the STS models do not have.
+func (c *feetechChain) readRegister(ctx context.Context, reg feetech.Register) (map[int][]byte, error) {
+	return c.bus.SyncRead(ctx, reg.Address, int(reg.Size), c.ids)
 }
 
 func (c *feetechChain) SetZeroHere(ctx context.Context) error {

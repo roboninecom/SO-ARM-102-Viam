@@ -117,7 +117,7 @@ func NewArm(ctx context.Context, _ resource.Dependencies, name resource.Name, co
 	if len(ids) == 0 {
 		ids = []int{1, 2, 3, 4, 5}
 	}
-	chain, err := newFeetechChain(ctx, conf.Port, baud, ids)
+	chain, err := newFeetechChain(ctx, conf.Port, baud, ids, logger)
 	if err != nil {
 		return nil, err
 	}

@@ -18,8 +18,17 @@ var ModelSTS3235 = func() feetech.Model {
 	return m
 }()
 
+// ModelSTS3250v2 is the STS3250 as it reports itself on SO-ARM 102 follower arms: model number
+// 2825, the number LeRobot uses. feetech-servo only knows the STS3250 as 1540.
+var ModelSTS3250v2 = func() feetech.Model {
+	m := feetech.ModelSTS3250
+	m.Number = 2825
+	return m
+}()
+
 func init() {
 	feetech.RegisterModel(&ModelSTS3235)
+	feetech.RegisterModel(&ModelSTS3250v2)
 }
 
 type entry struct {
