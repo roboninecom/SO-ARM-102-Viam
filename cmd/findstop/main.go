@@ -40,7 +40,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	var servos []*feetech.Servo
 	for i := 1; i <= 6; i++ {
 		servos = append(servos, feetech.NewServo(bus, i, &feetech.ModelSTS3215))
@@ -65,7 +65,7 @@ func main() {
 	if err := writeLimit(*limit); err != nil {
 		log.Fatal(err)
 	}
-	defer writeLimit(1000)
+	defer func() { _ = writeLimit(1000) }()
 	s := servos[*id-1]
 	start := pos[*id]
 	goal, stalled := start, 0
@@ -121,7 +121,7 @@ func shiftReading(port string, id, shift int) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer release()
+	defer func() { _ = release() }()
 	s := feetech.NewServo(bus, id, &feetech.ModelSTS3215)
 	if err := s.Disable(ctx); err != nil {
 		log.Fatal(err)
