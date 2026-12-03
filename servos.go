@@ -29,6 +29,8 @@ type servoChain interface {
 	// SetGoals writes raw goal positions and speeds (counts/s, 0 = servo maximum) in joint order.
 	SetGoals(ctx context.Context, goals, speeds []int) error
 	SetTorque(ctx context.Context, enabled bool) error
+	// SetTorqueLimit caps each servo's output torque, in per mille of its maximum (0-1000).
+	SetTorqueLimit(ctx context.Context, permille []int) error
 	Telemetry(ctx context.Context) ([]JointTelemetry, error)
 	// SetZeroHere rewrites each servo's position offset so its present position reads calib.Center.
 	SetZeroHere(ctx context.Context) error
@@ -93,6 +95,15 @@ func (c *feetechChain) SetTorque(ctx context.Context, enabled bool) error {
 		return c.group.EnableAll(ctx)
 	}
 	return c.group.DisableAll(ctx)
+}
+
+func (c *feetechChain) SetTorqueLimit(ctx context.Context, permille []int) error {
+	proto := c.bus.Protocol()
+	data := make(map[int][]byte, len(c.ids))
+	for i, id := range c.ids {
+		data[id] = proto.EncodeWord(uint16(min(max(permille[i], 0), 1000)))
+	}
+	return c.bus.SyncWrite(ctx, feetech.RegTorqueLimit.Address, int(feetech.RegTorqueLimit.Size), data)
 }
 
 func (c *feetechChain) Telemetry(ctx context.Context) ([]JointTelemetry, error) {
