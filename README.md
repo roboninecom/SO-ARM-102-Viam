@@ -9,7 +9,7 @@ Module ID: `robonine:so-arm102` in the [Viam registry](https://app.viam.com/regi
 
 | Model | API | Status |
 |---|---|---|
-| [`robonine:so-arm102:arm`](robonine_so-arm102_arm.md) | `rdk:component:arm` | in progress |
+| [`robonine:so-arm102:arm`](docs/arm.md) | `rdk:component:arm` | untested on hardware |
 | `robonine:so-arm102:gripper` | `rdk:component:gripper` | planned |
 
 ## Build

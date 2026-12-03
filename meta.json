@@ -17,5 +17,13 @@
       "darwin/arm64"
     ]
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "models": [
+    {
+      "api": "rdk:component:arm",
+      "model": "robonine:so-arm102:arm",
+      "short_description": "Joints 1-5 of the SO-ARM 102 follower arm (Feetech STS servos)",
+      "markdown_link": "docs/arm.md"
+    }
+  ]
 }
