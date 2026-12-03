@@ -1,7 +1,7 @@
 # Model `robonine:so-arm102:gripper`
 
-The SO-ARM 102 parallel gripper: two jaws on a rack and pinion, driven by servo 6 on the same
-bus as the arm. Opening 0-83 mm.
+The SO-ARM 102 parallel gripper: two jaws on a rack and pinion, driven by servo 6, a classic
+STS3215, on the same bus as the arm. Opening 0-85 mm.
 
 ## Configuration
 

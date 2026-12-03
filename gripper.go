@@ -17,15 +17,15 @@ import (
 	"go.viam.com/rdk/spatialmath"
 )
 
-// Gripper is the model of the SO-ARM 102 parallel gripper (servo 6).
+// Gripper is the model of the SO-ARM 102 parallel gripper: servo 6, a classic STS3215.
 var Gripper = resource.NewModel("robonine", "so-arm102", "gripper")
 
 const (
 	defaultGripperID        = 6
 	defaultGripperSpeedDegS = 180.0
 	defaultGripForcePercent = 50
-	// MaxWidthMM is the jaw opening at full travel: 41.5 mm per jaw in the URDF.
-	MaxWidthMM = 83.0
+	// MaxWidthMM is the jaw opening at full travel, from the SO-ARM 102 specifications.
+	MaxWidthMM = 85.0
 	// Jaw dimensions from the SO-ARM102 jaw meshes, in mm.
 	jawLengthMM    = 80.0
 	jawHeightMM    = 46.0
