@@ -76,12 +76,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer machine.Close(ctx)
-	a, err := arm.FromRobot(machine, *armName)
+	defer func() { _ = machine.Close(ctx) }()
+	a, err := arm.FromProvider(machine, *armName)
 	if err != nil {
 		log.Fatal(err)
 	}
-	g, err := gripper.FromRobot(machine, *gripName)
+	g, err := gripper.FromProvider(machine, *gripName)
 	if err != nil {
 		log.Fatal(err)
 	}
