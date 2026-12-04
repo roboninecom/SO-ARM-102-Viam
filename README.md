@@ -44,6 +44,18 @@ Calibrate the arm and the gripper first: see [docs/arm.md](docs/arm.md#calibrati
 [docs/gripper.md](docs/gripper.md#calibration). The gripper positions above are
 from the reference follower; each servo's offset differs, so measure your own.
 
+## SDK example
+
+[`examples/demo`](examples/demo/main.go) drives the arm and gripper through a short sequence with the
+Viam Go SDK. It checks every pose against the arm's kinematics first, so the gripper tip stays above
+the table and in front of the base:
+
+```bash
+go run ./examples/demo -address <machine>.viam.cloud -key-id <api key id> -key <api key> -dry
+```
+
+Drop `-dry` to move the arm.
+
 ## Build
 
 ```bash
