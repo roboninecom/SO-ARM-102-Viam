@@ -30,6 +30,11 @@ const (
 	defaultBaudRate  = 1_000_000
 	defaultSpeedDegS = 60.0
 	maxSpeedDegS     = 400.0
+	// defaultAccelDegS2 ramps moves up to speed instead of starting at full speed.
+	defaultAccelDegS2 = 500.0
+	// maxAccelDegS2 is the servo's largest acceleration setting, 254 units of 100 counts/s².
+	maxAccelDegS2  = 254 * accelUnitDegS2
+	accelUnitDegS2 = 100 * 360.0 / calib.CountsPerRev
 )
 
 // JointNames are the arm joints in kinematic order, named as in the LeRobot SO-ARM 102 plugin.
@@ -63,6 +68,24 @@ type Config struct {
 	ZeroPositions []int `json:"zero_positions,omitempty"`
 	// SpeedDegsPerSec is the default speed of the fastest joint in a move. Default 60.
 	SpeedDegsPerSec float64 `json:"speed_degs_per_sec,omitempty"`
+	// AccelDegsPerSec2 is how fast each joint ramps up to speed and back down. Default 500.
+	AccelDegsPerSec2 float64 `json:"acceleration_degs_per_sec_per_sec,omitempty"`
+}
+
+// accelUnits converts an acceleration in °/s² to the servo register, falling back to def.
+func accelUnits(degS2, def float64) int {
+	if degS2 == 0 {
+		degS2 = def
+	}
+	return min(254, max(1, int(math.Round(degS2/accelUnitDegS2))))
+}
+
+func validateAccel(path string, degS2 float64) error {
+	if degS2 < 0 || degS2 > maxAccelDegS2 {
+		return resource.NewConfigValidationError(path,
+			fmt.Errorf("acceleration_degs_per_sec_per_sec must be in 0..%.0f", maxAccelDegS2))
+	}
+	return nil
 }
 
 // Validate checks the configuration.
@@ -85,6 +108,9 @@ func (cfg *Config) Validate(path string) ([]string, []string, error) {
 	if cfg.SpeedDegsPerSec < 0 || cfg.SpeedDegsPerSec > maxSpeedDegS {
 		return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("speed_degs_per_sec must be in 0..%v", maxSpeedDegS))
 	}
+	if err := validateAccel(path, cfg.AccelDegsPerSec2); err != nil {
+		return nil, nil, err
+	}
 	return nil, nil, nil
 }
 
@@ -98,10 +124,12 @@ type soArm102 struct {
 	opMgr  *operation.SingleOperationManager
 	moving atomic.Bool
 
-	// mu guards joints (set_zero rewrites them) and manualMode.
+	// mu guards joints (set_zero rewrites them), manualMode and manualTimer.
 	mu         sync.Mutex
 	joints     []calib.Joint
 	manualMode bool
+	// manualTimer ends a manual mode entered for a limited time.
+	manualTimer *time.Timer
 }
 
 func newArm(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (arm.Arm, error) {
@@ -161,6 +189,7 @@ func newArmWithChain(name resource.Name, conf Config, chain servoChain, logger l
 	if speed == 0 {
 		speed = defaultSpeedDegS
 	}
+	chain.SetAcceleration(accelUnits(conf.AccelDegsPerSec2, defaultAccelDegS2))
 	return &soArm102{
 		name:   name,
 		logger: logger,
@@ -265,7 +294,18 @@ func (a *soArm102) MoveThroughJointPositionsStreamed(
 		prevT   time.Duration
 		started bool
 	)
-	for batch := range batches {
+	for {
+		var batch []arm.TrajectoryPoint
+		var ok bool
+		// Wait for the next batch, or for Stop or the caller to cancel the move.
+		select {
+		case batch, ok = <-batches:
+		case <-ctx.Done():
+			return a.drv.stopWith(ctx.Err())
+		}
+		if !ok {
+			break
+		}
 		for _, p := range batch {
 			goal, err := a.toCounts(p.Positions)
 			if err != nil {
@@ -364,9 +404,11 @@ func (a *soArm102) Properties(context.Context, map[string]interface{}) (arm.Prop
 }
 
 // SetManualMode turns torque off so the arm can be moved by hand, or back on holding the current pose.
+// Any call replaces the timer of an earlier timed manual mode.
 func (a *soArm102) SetManualMode(ctx context.Context, manualMode bool, enabledFor time.Duration, _ map[string]interface{}) error {
 	if !manualMode {
 		a.mu.Lock()
+		a.stopManualTimerLocked()
 		wasManual := a.manualMode
 		a.manualMode = false
 		a.mu.Unlock()
@@ -381,19 +423,35 @@ func (a *soArm102) SetManualMode(ctx context.Context, manualMode bool, enabledFo
 		return err
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.stopManualTimerLocked()
 	a.manualMode = true
-	a.mu.Unlock()
 	if enabledFor > 0 {
 		a.logger.Infof("manual mode for %v", enabledFor)
-		time.AfterFunc(enabledFor, func() {
+		var t *time.Timer
+		t = time.AfterFunc(enabledFor, func() {
+			a.mu.Lock()
+			current := a.manualTimer == t
+			a.mu.Unlock()
+			if !current {
+				return // replaced or cancelled after it fired
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if err := a.SetManualMode(ctx, false, 0, nil); err != nil {
 				a.logger.Warnf("leave manual mode: %v", err)
 			}
 		})
+		a.manualTimer = t
 	}
 	return nil
+}
+
+func (a *soArm102) stopManualTimerLocked() {
+	if a.manualTimer != nil {
+		a.manualTimer.Stop()
+		a.manualTimer = nil
+	}
 }
 
 func (a *soArm102) ManualMode(context.Context, map[string]interface{}) (bool, error) {
@@ -433,6 +491,9 @@ func (a *soArm102) Status(ctx context.Context) (map[string]interface{}, error) {
 			"voltage_v":     t.Voltage,
 			"load_permille": t.Load,
 		}
+		if t.Flags != "" {
+			joints[i].(map[string]interface{})["status_flags"] = t.Flags
+		}
 	}
 	return map[string]interface{}{
 		"joints":      joints,
@@ -445,8 +506,8 @@ func (a *soArm102) Status(ctx context.Context) (map[string]interface{}, error) {
 // DoCommand supports:
 //
 //	{"command": "status"}    servo telemetry, the same as Status
-//	{"command": "set_zero"}  calibrate: with the arm held in the kinematic zero pose, rewrite each
-//	                         servo's position offset so that pose reads 2048. Torque turns off.
+//	{"command": "set_zero"}  calibrate: with torque off and the arm held in the kinematic zero pose,
+//	                         rewrite each servo's position offset so that pose reads 2048.
 //	{"command": "torque", "enabled": false}
 func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	name, _ := cmd["command"].(string)
@@ -454,9 +515,19 @@ func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 	case "status":
 		return a.Status(ctx)
 	case "set_zero":
-		a.opMgr.CancelRunning(ctx)
 		a.drv.mu.Lock()
-		err := a.drv.chain.SetZeroHere(ctx)
+		// The servos keep torque across a module restart, so ask them rather than trusting torqueOn.
+		torqueOn, err := a.drv.chain.TorqueEnabled(ctx)
+		if err != nil || torqueOn {
+			a.drv.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			// Writing the offsets turns torque off, which would drop an arm the servos are holding.
+			return nil, errors.New(`set_zero needs torque off: run {"command": "torque", "enabled": false} ` +
+				`or enter manual mode, hold the arm in the zero pose, then run set_zero`)
+		}
+		err = a.drv.chain.SetZeroHere(ctx)
 		a.drv.torqueOn = false
 		a.drv.mu.Unlock()
 		if err != nil {
@@ -488,6 +559,9 @@ func (a *soArm102) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 }
 
 func (a *soArm102) Close(ctx context.Context) error {
+	a.mu.Lock()
+	a.stopManualTimerLocked()
+	a.mu.Unlock()
 	a.opMgr.CancelRunning(ctx)
 	return a.drv.chain.Close()
 }

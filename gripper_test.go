@@ -125,3 +125,34 @@ func TestGripperConfigValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestGripperRefusesOutsideTravel(t *testing.T) {
+	// Reading far outside 1000..2000 means the calibrated travel runs the wrong way round the wrap.
+	g, chain := newTestGripper(t, 3000)
+	if err := g.Open(context.Background(), nil); err == nil {
+		t.Fatal("opened from outside the calibrated travel")
+	}
+	if _, err := g.Grab(context.Background(), nil); err == nil {
+		t.Fatal("grabbed from outside the calibrated travel")
+	}
+	if chain.torque {
+		t.Error("torque turned on for a refused move")
+	}
+}
+
+func TestGripperRangeChecks(t *testing.T) {
+	for _, c := range []struct{ closed, open int }{{4000, 4096}, {-1, 2000}, {1000, 1020}} {
+		conf := GripperConfig{Port: "p", ClosedPosition: intp(c.closed), OpenPosition: intp(c.open)}
+		if _, _, err := conf.Validate("g"); err == nil {
+			t.Errorf("closed %d open %d accepted", c.closed, c.open)
+		}
+	}
+	// The reference follower: closed 4000, open 105, nearly a full turn without crossing the wrap.
+	conf := GripperConfig{Port: "p", ClosedPosition: intp(4000), OpenPosition: intp(105)}
+	if _, _, err := conf.Validate("g"); err != nil {
+		t.Errorf("reference calibration rejected: %v", err)
+	}
+	if err := checkInTravel(70, 4000, 105); err != nil {
+		t.Errorf("open stop past the recorded end rejected: %v", err)
+	}
+}

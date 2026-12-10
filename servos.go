@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/hipsterbrown/feetech-servo/feetech"
 	"go.viam.com/rdk/logging"
@@ -20,6 +22,8 @@ type JointTelemetry struct {
 	Temperature int     `json:"temperature_c"`
 	Voltage     float64 `json:"voltage_v"`
 	Load        int     `json:"load_permille"`
+	// Flags are condition flags (overload, overheat, voltage) the servo last reported, if any.
+	Flags string `json:"status_flags,omitempty"`
 }
 
 // servoChain is the hardware the arm drives: an ordered set of servos, one per joint.
@@ -30,6 +34,11 @@ type servoChain interface {
 	// SetGoals writes raw goal positions and speeds (counts/s, 0 = servo maximum) in joint order.
 	SetGoals(ctx context.Context, goals, speeds []int) error
 	SetTorque(ctx context.Context, enabled bool) error
+	// TorqueEnabled reports whether any servo has torque on.
+	TorqueEnabled(ctx context.Context) (bool, error)
+	// SetAcceleration sets the acceleration used by later SetGoals, in register units of
+	// about 8.8°/s² (0 = servo maximum).
+	SetAcceleration(units int)
 	// SetTorqueLimit caps each servo's output torque, in per mille of its maximum (0-1000).
 	SetTorqueLimit(ctx context.Context, permille []int) error
 	Telemetry(ctx context.Context) ([]JointTelemetry, error)
@@ -44,14 +53,25 @@ type feetechChain struct {
 	group   *feetech.ServoGroup
 	servos  []*feetech.Servo
 	ids     []int
+	logger  logging.Logger
+	acc     int
+
+	// flagMu guards flags, the condition flags each servo last reported, and the warning throttle.
+	flagMu   sync.Mutex
+	flags    map[int]feetech.StatusError
+	warned   string
+	warnedAt time.Time
 }
+
+// flagWarnInterval is how often the same condition flags are logged again.
+const flagWarnInterval = 30 * time.Second
 
 func newFeetechChain(ctx context.Context, port string, baud int, ids []int, logger logging.Logger) (*feetechChain, error) {
 	bus, release, err := busmgr.Acquire(port, baud)
 	if err != nil {
 		return nil, err
 	}
-	c := &feetechChain{bus: bus, release: release, ids: ids}
+	c := &feetechChain{bus: bus, release: release, ids: ids, logger: logger, flags: map[int]feetech.StatusError{}}
 	for _, id := range ids {
 		s := feetech.NewServo(bus, id, nil)
 		num, err := bus.Ping(ctx, id)
@@ -70,11 +90,49 @@ func newFeetechChain(ctx context.Context, port string, baud int, ids []int, logg
 	return c, nil
 }
 
+// tolerate records condition flags and drops them from err. A servo reporting overload,
+// overheat or low voltage still answers with good data; only a failed exchange is an error.
+func (c *feetechChain) tolerate(err error) error {
+	flagged := map[int]feetech.StatusError{}
+	var syncErr *feetech.SyncReadError
+	var servoErr *feetech.ServoError
+	switch status, ok := feetech.ConditionStatus(err); {
+	case err == nil:
+	case !ok:
+		return err
+	case errors.As(err, &syncErr):
+		flagged = syncErr.Status
+	case errors.As(err, &servoErr):
+		flagged[servoErr.ID] = status
+	default:
+		flagged[0] = status
+	}
+	c.flagMu.Lock()
+	defer c.flagMu.Unlock()
+	for _, id := range c.ids {
+		delete(c.flags, id)
+	}
+	if len(flagged) == 0 {
+		c.warned = ""
+		return nil
+	}
+	for id, st := range flagged {
+		c.flags[id] = st
+	}
+	if msg := err.Error(); msg != c.warned || time.Since(c.warnedAt) > flagWarnInterval {
+		c.logger.Warnf("servo condition: %s", msg)
+		c.warned, c.warnedAt = msg, time.Now()
+	}
+	return nil
+}
+
 func (c *feetechChain) Positions(ctx context.Context) ([]int, error) {
 	// A sync read now and then misses a byte on a busy bus; one retry clears it.
 	m, err := c.group.Positions(ctx)
+	err = c.tolerate(err)
 	if err != nil && ctx.Err() == nil {
 		m, err = c.group.Positions(ctx)
+		err = c.tolerate(err)
 	}
 	if err != nil {
 		return nil, err
@@ -91,20 +149,35 @@ func (c *feetechChain) Positions(ctx context.Context) ([]int, error) {
 }
 
 func (c *feetechChain) SetGoals(ctx context.Context, goals, speeds []int) error {
-	pos := make(feetech.PositionMap, len(c.ids))
-	spd := make(feetech.PositionMap, len(c.ids))
+	req := make(map[int]feetech.GoalRequest, len(c.ids))
 	for i, id := range c.ids {
-		pos[id] = goals[i]
-		spd[id] = speeds[i]
+		req[id] = feetech.GoalRequest{Position: goals[i], Speed: min(max(speeds[i], 0), 0xFFFF), Acc: c.acc}
 	}
-	return c.group.SetPositionsWithSpeed(ctx, pos, spd)
+	return c.group.SetGoals(ctx, req)
+}
+
+func (c *feetechChain) SetAcceleration(units int) {
+	c.acc = min(max(units, 0), 254)
 }
 
 func (c *feetechChain) SetTorque(ctx context.Context, enabled bool) error {
 	if enabled {
-		return c.group.EnableAll(ctx)
+		return c.tolerate(c.group.EnableAll(ctx))
 	}
-	return c.group.DisableAll(ctx)
+	return c.tolerate(c.group.DisableAll(ctx))
+}
+
+func (c *feetechChain) TorqueEnabled(ctx context.Context) (bool, error) {
+	m, err := c.readRegister(ctx, feetech.RegTorqueEnable)
+	if err != nil {
+		return false, err
+	}
+	for _, b := range m {
+		if len(b) == 1 && b[0] != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (c *feetechChain) SetTorqueLimit(ctx context.Context, permille []int) error {
@@ -134,9 +207,14 @@ func (c *feetechChain) Telemetry(ctx context.Context) ([]JointTelemetry, error) 
 		return nil, err
 	}
 	proto := c.bus.Protocol()
+	c.flagMu.Lock()
+	defer c.flagMu.Unlock()
 	out := make([]JointTelemetry, len(c.ids))
 	for i, id := range c.ids {
 		t := JointTelemetry{ID: id, Model: c.servos[i].Model().Name, Raw: pos[i]}
+		if st, ok := c.flags[id]; ok {
+			t.Flags = st.Error()
+		}
 		if b := temp[id]; len(b) == 1 {
 			t.Temperature = int(b[0])
 		}
@@ -158,7 +236,8 @@ func (c *feetechChain) Telemetry(ctx context.Context) ([]JointTelemetry, error) 
 // readRegister sync-reads one register from every servo. ServoGroup.ReadRegister only resolves
 // registers for models with their own register table, which the STS models do not have.
 func (c *feetechChain) readRegister(ctx context.Context, reg feetech.Register) (map[int][]byte, error) {
-	return c.bus.SyncRead(ctx, reg.Address, int(reg.Size), c.ids)
+	m, err := c.bus.SyncRead(ctx, reg.Address, int(reg.Size), c.ids)
+	return m, c.tolerate(err)
 }
 
 func (c *feetechChain) SetZeroHere(ctx context.Context) error {
@@ -167,11 +246,11 @@ func (c *feetechChain) SetZeroHere(ctx context.Context) error {
 	}
 	proto := c.bus.Protocol()
 	for _, s := range c.servos {
-		if err := s.WriteRegister(ctx, "position_offset", proto.EncodeWord(0)); err != nil {
+		if err := c.tolerate(s.WriteRegister(ctx, "position_offset", proto.EncodeWord(0))); err != nil {
 			return fmt.Errorf("servo %d: clear offset: %w", s.ID(), err)
 		}
 		raw, err := s.Position(ctx)
-		if err != nil {
+		if err = c.tolerate(err); err != nil {
 			return fmt.Errorf("servo %d: read position: %w", s.ID(), err)
 		}
 		off, err := calib.HomingOffset(raw)
@@ -179,7 +258,7 @@ func (c *feetechChain) SetZeroHere(ctx context.Context) error {
 			return fmt.Errorf("servo %d: %w", s.ID(), err)
 		}
 		word := calib.EncodeSignMagnitude(off, feetech.RegPositionOffset.SignBit)
-		if err := s.WriteRegister(ctx, "position_offset", proto.EncodeWord(word)); err != nil {
+		if err := c.tolerate(s.WriteRegister(ctx, "position_offset", proto.EncodeWord(word))); err != nil {
 			return fmt.Errorf("servo %d: write offset: %w", s.ID(), err)
 		}
 	}

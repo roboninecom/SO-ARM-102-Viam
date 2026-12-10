@@ -15,6 +15,8 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
+
+	"soarm102/internal/calib"
 )
 
 // Gripper is the model of the SO-ARM 102 parallel gripper: servo 6, a classic STS3215.
@@ -35,6 +37,9 @@ const (
 	// squeezeMM is how far past the contact point the goal is set while holding,
 	// so the jaws press on the object without stalling at full closing travel.
 	squeezeMM = 3.0
+	// wrapMarginCounts is how far past a calibrated end the jaws may read (they overshoot the
+	// recorded ends a little) before the reading counts as outside the calibrated travel.
+	wrapMarginCounts = 100
 )
 
 func init() {
@@ -60,7 +65,11 @@ type GripperConfig struct {
 	GripForcePercent int `json:"grip_force_percent,omitempty"`
 	// SpeedDegsPerSec of the servo. Default 180.
 	SpeedDegsPerSec float64 `json:"speed_degs_per_sec,omitempty"`
+	// AccelDegsPerSec2 is how fast the servo ramps up to speed and back down. Default 1000.
+	AccelDegsPerSec2 float64 `json:"acceleration_degs_per_sec_per_sec,omitempty"`
 }
+
+const defaultGripperAccelDegS2 = 1000.0
 
 // Validate checks the configuration.
 func (cfg *GripperConfig) Validate(path string) ([]string, []string, error) {
@@ -70,8 +79,10 @@ func (cfg *GripperConfig) Validate(path string) ([]string, []string, error) {
 	if (cfg.ClosedPosition == nil) != (cfg.OpenPosition == nil) {
 		return nil, nil, resource.NewConfigValidationError(path, errors.New("set both closed_position and open_position, or neither"))
 	}
-	if cfg.ClosedPosition != nil && absInt(*cfg.OpenPosition-*cfg.ClosedPosition) < 50 {
-		return nil, nil, resource.NewConfigValidationError(path, errors.New("open_position and closed_position are too close; recalibrate"))
+	if cfg.ClosedPosition != nil {
+		if err := checkGripperRange(*cfg.ClosedPosition, *cfg.OpenPosition); err != nil {
+			return nil, nil, resource.NewConfigValidationError(path, err)
+		}
 	}
 	if cfg.GripForcePercent < 0 || cfg.GripForcePercent > 100 {
 		return nil, nil, resource.NewConfigValidationError(path, errors.New("grip_force_percent must be in 1..100"))
@@ -79,7 +90,36 @@ func (cfg *GripperConfig) Validate(path string) ([]string, []string, error) {
 	if cfg.SpeedDegsPerSec < 0 || cfg.SpeedDegsPerSec > maxSpeedDegS {
 		return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("speed_degs_per_sec must be in 0..%v", maxSpeedDegS))
 	}
+	if err := validateAccel(path, cfg.AccelDegsPerSec2); err != nil {
+		return nil, nil, err
+	}
 	return nil, nil, nil
+}
+
+// checkGripperRange checks a closed/open pair: both on the encoder and far enough apart.
+func checkGripperRange(closed, open int) error {
+	for _, v := range []int{closed, open} {
+		if v < 0 || v >= calib.CountsPerRev {
+			return fmt.Errorf("gripper positions must be in 0..%d, got %d", calib.CountsPerRev-1, v)
+		}
+	}
+	if absInt(open-closed) < 50 {
+		return errors.New("open_position and closed_position are too close; recalibrate")
+	}
+	return nil
+}
+
+// checkInTravel rejects a reading outside the calibrated travel. The jaws cannot get there
+// unless the travel crosses the encoder wrap (4095 to 0), where the calibrated range runs the
+// wrong way round and a move would drive the jaws the long way into their stop.
+func checkInTravel(raw, closed, open int) error {
+	lo, hi := min(closed, open), max(closed, open)
+	if raw < lo-wrapMarginCounts || raw > hi+wrapMarginCounts {
+		return fmt.Errorf("gripper reads %d, outside its calibrated travel %d..%d: the travel crosses "+
+			"the encoder wrap (4095 to 0). Shift the servo's position offset so the whole travel reads "+
+			"inside 0..4095 (cmd/findstop -shift), then recalibrate", raw, lo, hi)
+	}
+	return nil
 }
 
 type soArm102Gripper struct {
@@ -142,6 +182,7 @@ func newGripperWithChain(name resource.Name, conf GripperConfig, chain servoChai
 		opMgr:  operation.NewSingleOperationManager(),
 		force:  force * 10,
 	}
+	chain.SetAcceleration(accelUnits(conf.AccelDegsPerSec2, defaultGripperAccelDegS2))
 	if conf.ClosedPosition != nil {
 		g.closed, g.open, g.calibrated = *conf.ClosedPosition, *conf.OpenPosition, true
 	} else {
@@ -176,9 +217,22 @@ func (g *soArm102Gripper) widthMM(raw int) (float64, error) {
 	return float64(raw-closed) / countsPerMM(closed, open), nil
 }
 
+// limitsInTravel returns the calibration after checking the jaws read inside it.
+func (g *soArm102Gripper) limitsInTravel(ctx context.Context) (closed, open int, err error) {
+	closed, open, err = g.limits()
+	if err != nil {
+		return 0, 0, err
+	}
+	raw, err := g.drv.positions(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	return closed, open, checkInTravel(raw[0], closed, open)
+}
+
 // Open opens the jaws fully at full torque.
 func (g *soArm102Gripper) Open(ctx context.Context, _ map[string]interface{}) error {
-	_, open, err := g.limits()
+	_, open, err := g.limitsInTravel(ctx)
 	if err != nil {
 		return err
 	}
@@ -198,7 +252,7 @@ func (g *soArm102Gripper) Open(ctx context.Context, _ map[string]interface{}) er
 
 // Grab closes the jaws with limited torque. It returns true when they stopped on an object.
 func (g *soArm102Gripper) Grab(ctx context.Context, _ map[string]interface{}) (bool, error) {
-	closed, open, err := g.limits()
+	closed, open, err := g.limitsInTravel(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -313,6 +367,9 @@ func (g *soArm102Gripper) Status(ctx context.Context) (map[string]interface{}, e
 		"torque_on":     torqueOn,
 		"is_moving":     g.moving.Load(),
 	}
+	if tel[0].Flags != "" {
+		out["status_flags"] = tel[0].Flags
+	}
 	if w, err := g.widthMM(tel[0].Raw); err == nil {
 		out["width_mm"] = w
 	}
@@ -356,7 +413,7 @@ func (g *soArm102Gripper) DoCommand(ctx context.Context, cmd map[string]interfac
 			g.open = raw[0]
 		}
 		// Usable straight away once both ends are recorded and far enough apart.
-		g.calibrated = absInt(g.open-g.closed) >= 50
+		g.calibrated = checkGripperRange(g.closed, g.open) == nil
 		return map[string]interface{}{
 			"closed_position": g.closed,
 			"open_position":   g.open,
@@ -368,7 +425,7 @@ func (g *soArm102Gripper) DoCommand(ctx context.Context, cmd map[string]interfac
 		if !ok || width < 0 || width > MaxWidthMM {
 			return nil, fmt.Errorf("set_width needs width_mm in 0..%v", MaxWidthMM)
 		}
-		closed, open, err := g.limits()
+		closed, open, err := g.limitsInTravel(ctx)
 		if err != nil {
 			return nil, err
 		}

@@ -22,6 +22,7 @@ default, set up the same way as for the [LeRobot plugin](https://github.com/robo
 | `joint_directions` | int[5] | no | `1` or `-1` per joint: the sign between servo counts and the kinematic angle. Default `[1, -1, -1, 1, 1]`, as measured on the SO-ARM 102 follower. |
 | `zero_positions` | int[5] | no | Raw servo count per joint at the kinematic zero pose. Default `2048`, which `set_zero` calibrates to. |
 | `speed_degs_per_sec` | float | no | Speed of the fastest joint in a move. Default `60`, maximum `400`. |
+| `acceleration_degs_per_sec_per_sec` | float | no | How fast each joint ramps up to speed and back down. Default `500`, maximum about `2230`. |
 
 ## Kinematics
 
@@ -79,7 +80,8 @@ ahead, wrist straight, jaws opening sideways) and run `set_zero`, then redo the 
 1. Turn torque off: `{"command": "torque", "enabled": false}`.
 2. Hold the arm in the zero pose above.
 3. Run `{"command": "set_zero"}`. This writes each servo's position offset (EEPROM) so the
-   pose reads 2048. It replaces a LeRobot calibration on the same servos.
+   pose reads 2048. It replaces a LeRobot calibration on the same servos. It refuses to run while
+   any servo has torque on, so it cannot drop an arm the servos are holding.
 
 Either way, finish by moving one joint at a time with small moves to check its direction.
 
@@ -87,8 +89,12 @@ Either way, finish by moving one joint at a time with small moves to check its d
 
 | Command | Effect |
 |---|---|
-| `{"command": "status"}` | Raw position, angle, temperature, voltage and load per servo. |
+| `{"command": "status"}` | Raw position, angle, temperature, voltage and load per servo, and `status_flags` for a servo reporting overload, overheat or voltage. |
 | `{"command": "torque", "enabled": false}` | Torque off or on. On holds the current pose. |
 | `{"command": "set_zero"}` | Calibrate the current pose as the zero pose (see above). |
 
-Manual mode (`SetManualMode`) also turns torque off so the arm can be posed by hand.
+Manual mode (`SetManualMode`) also turns torque off so the arm can be posed by hand. With a
+duration it ends by itself; a later `SetManualMode` call or closing the arm cancels that timer.
+
+A servo that reports overload, overheat or low voltage still answers with good data. The module
+keeps using it, logs the condition and shows it in `status`, instead of failing every read.

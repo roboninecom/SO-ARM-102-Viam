@@ -25,6 +25,7 @@ type fakeChain struct {
 	last   time.Time
 	zeroed bool
 	limits []int
+	acc    int
 	// stopAt, when set, is a raw position per servo the fake cannot pass, like an object in the jaws.
 	stopAt []int
 }
@@ -91,6 +92,18 @@ func (c *fakeChain) SetTorque(_ context.Context, on bool) error {
 	c.advance()
 	c.torque = on
 	return nil
+}
+
+func (c *fakeChain) SetAcceleration(units int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acc = units
+}
+
+func (c *fakeChain) TorqueEnabled(context.Context) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.torque, nil
 }
 
 func (c *fakeChain) SetTorqueLimit(_ context.Context, permille []int) error {
@@ -258,7 +271,21 @@ func TestManualModeBlocksMoves(t *testing.T) {
 func TestSetZero(t *testing.T) {
 	chain := newFakeChain(100, 200, 300, 400, 500)
 	a := newTestArm(t, Config{Port: "fake", ZeroPositions: []int{100, 200, 300, 400, 500}}, chain)
-	if _, err := a.DoCommand(context.Background(), map[string]interface{}{"command": "set_zero"}); err != nil {
+	ctx := context.Background()
+	// Under torque, set_zero would drop the arm: it must refuse and leave the servos alone.
+	if err := a.drv.setTorque(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DoCommand(ctx, map[string]interface{}{"command": "set_zero"}); err == nil {
+		t.Fatal("set_zero allowed with torque on")
+	}
+	if chain.zeroed || !chain.torque {
+		t.Fatal("set_zero touched the servos while refusing")
+	}
+	if _, err := a.DoCommand(ctx, map[string]interface{}{"command": "torque", "enabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DoCommand(ctx, map[string]interface{}{"command": "set_zero"}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := a.JointPositions(context.Background(), nil)
@@ -291,4 +318,90 @@ func TestMoveToPositionPlans(t *testing.T) {
 	if d := spatialmath.PoseDelta(want, got).Point().Norm(); d > 3 {
 		t.Errorf("ended %.1f mm from the target", d)
 	}
+}
+
+func TestStopEndsStreamedTrajectory(t *testing.T) {
+	chain := newFakeChain(2048, 2048, 2048, 2048, 2048)
+	a := newTestArm(t, Config{Port: "fake", SpeedDegsPerSec: 360}, chain)
+	// One batch, then the client goes quiet without closing the stream.
+	batches := make(chan []arm.TrajectoryPoint, 1)
+	responses := make(chan arm.Response, 1)
+	batches <- []arm.TrajectoryPoint{{Time: 0, Positions: []referenceframe.Input{0.05, 0, 0, 0, 0}}}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- a.MoveThroughJointPositionsStreamed(context.Background(), batches, responses, nil)
+	}()
+	select {
+	case <-responses:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first batch not acknowledged")
+	}
+	if err := a.Stop(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Error("streamed move returned no error after Stop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("streamed move still waiting for batches after Stop")
+	}
+}
+
+func TestTimedManualModeEnds(t *testing.T) {
+	chain := newFakeChain(2048, 2048, 2048, 2048, 2048)
+	a := newTestArm(t, Config{Port: "fake"}, chain)
+	ctx := context.Background()
+	if err := a.SetManualMode(ctx, true, 50*time.Millisecond, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if on, _ := a.ManualMode(ctx, nil); on {
+		t.Fatal("timed manual mode did not end")
+	}
+}
+
+func TestManualModeTimerCancelled(t *testing.T) {
+	chain := newFakeChain(2048, 2048, 2048, 2048, 2048)
+	a := newTestArm(t, Config{Port: "fake"}, chain)
+	ctx := context.Background()
+	// A short timed manual mode, replaced by an open-ended one: the old timer must not end it.
+	if err := a.SetManualMode(ctx, true, 50*time.Millisecond, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetManualMode(ctx, true, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if on, _ := a.ManualMode(ctx, nil); !on {
+		t.Fatal("an earlier manual-mode timer ended the current manual mode")
+	}
+	// Closing the arm stops a pending timer.
+	if err := a.SetManualMode(ctx, true, 50*time.Millisecond, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if chain.torque {
+		t.Fatal("manual-mode timer turned torque on after Close")
+	}
+}
+
+func TestAccelerationSet(t *testing.T) {
+	chain := newFakeChain(2048, 2048, 2048, 2048, 2048)
+	newTestArm(t, Config{Port: "fake"}, chain)
+	if want := accelUnits(0, defaultAccelDegS2); chain.acc != want || want == 0 {
+		t.Fatalf("acceleration %d, want %d", chain.acc, want)
+	}
+	if err := (&Config{Port: "p", AccelDegsPerSec2: 1e6}).validateErr(); err == nil {
+		t.Error("absurd acceleration accepted")
+	}
+}
+
+func (cfg *Config) validateErr() error {
+	_, _, err := cfg.Validate("arm")
+	return err
 }
